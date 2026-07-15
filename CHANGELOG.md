@@ -6,6 +6,13 @@ The two tools are versioned separately because they're typically updated togethe
 
 ---
 
+## rew_iqc.py — v1.4.1 (2026-07-15)
+
+### Fixed
+- `--host` / `--port` were silently ignored in operator mode (the default mode): `REWClient`'s default base URL was bound at class-definition time, so `main()` updating the global had no effect on the no-arg `REWClient()` constructed by `operator_loop`. The default is now resolved at call time. Batch and single-measurement modes were unaffected (they passed the base explicitly).
+- Masks exported from the limit-tool GUI with **floating** or **normalize-to-frequency** normalization are now evaluated the way the GUI documents (and the way its own Run Test button behaves): floating masks best-fit shift the measurement to the envelope midline within the evaluation range before comparison; normalize masks shift the measurement to read 0 dB at `metadata.fr.norm_ref_freq`. Previously the normalization metadata was ignored and such masks were compared as absolute dB SPL, so normal unit-to-unit sensitivity spread produced false failures. Absolute masks (the default) are unaffected. The applied shift is logged, stored on `IQCResult.mag_shift_db`, and shown in the plot legend; the raw FR CSV always keeps the unshifted data as pulled from REW.
+- `open_plot` was macOS-only (`/usr/bin/open`); it now uses `os.startfile` on Windows and `xdg-open` on Linux.
+
 ## rew_iqc.py — v1.4.0 (2026-07-15)
 
 ### Added
@@ -47,6 +54,12 @@ The two tools are versioned separately because they're typically updated togethe
 - The CSV report adds the new `hohd_result` column at position 9, before `violations_summary` and `plot_file`. Downstream parsers that read by column name are unaffected; parsers that read by index need updating.
 
 ---
+
+## limit_tool (rew_limits_gui.py) — v1.1.1 (2026-07-15)
+
+### Fixed
+- Asymmetric offsets were impossible after ever selecting a Symmetric offset type: switching to Symmetric connected a fresh `valueChanged` handler that mirrored the upper spinner into the lower one and never disconnected it, so the lower spinner kept following the upper one in Asymmetric mode (and duplicate connections accumulated on every toggle). The mirror is now a single permanent connection that checks the current mode. The lower spinner also starts disabled, matching the default Symmetric selection.
+- Offset limits on the THD and HOHD tabs used dB-domain math on %-domain data: a "%" offset was converted to dB via `20·log10(1 + x/100)` and *added* to the percent basis (so +50% on a 1.0% THD basis produced 4.5% instead of 1.5%), and a "dB" offset added its raw value as percentage points. Offsets on %-domain tabs are now multiplicative, treating distortion % as the amplitude ratio it is: a dB offset scales by `10^(x/20)` (+6 dB doubles the allowed distortion) and a % offset scales relative to the basis (+50% → 1.5×). The FR tab's dB-domain behavior is unchanged. Re-check any THD/HOHD masks built with the offset method in earlier versions.
 
 ## limit_tool (rew_limits_gui.py) — v1.1.0 (2026-04-29)
 

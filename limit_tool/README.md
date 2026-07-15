@@ -1,6 +1,6 @@
 # AudioMacGyver's REW Limit Tool
 
-**v1.1.0** — A FabFilter-inspired GUI for building factory IQC PASS/FAIL limit masks from REW (Room EQ Wizard) measurements. Designed to integrate with the [rew-iqc](https://github.com/audiomacgyver/rew-iqc) factory tool.
+**v1.1.1** — A FabFilter-inspired GUI for building factory IQC PASS/FAIL limit masks from REW (Room EQ Wizard) measurements. Designed to integrate with the [rew-iqc](https://github.com/audiomacgyver/rew-iqc) factory tool.
 
 ![Main window](screenshots/main-anchors.png)
 

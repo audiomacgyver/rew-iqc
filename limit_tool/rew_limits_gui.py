@@ -30,7 +30,7 @@ Usage:
 Author: Jesse Lippert (audiomacgyver)
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 APP_TITLE = "AudioMacGyver's REW Limit Tool"
 
 import sys
@@ -962,21 +962,45 @@ def compute_sigma_limits(stack, basis, sigma_mult, shape='both'):
     return basis, upper, lower
 
 
-def compute_offset_limits(basis, offset_type, offset_up, offset_down, shape='both'):
+def compute_offset_limits(basis, offset_type, offset_up, offset_down, shape='both',
+                          data_unit='dB'):
     """Compute basis +/- offset (no statistics).
 
     Args:
         basis: 1-d array - the curve to build limits around
-        offset_type: 'dB' or '%'
+        offset_type: 'dB' or '%' - the unit of the offset values
         offset_up: positive headroom above basis
         offset_down: positive amount below basis
         shape: 'both', 'upper', 'lower'
+        data_unit: 'dB' when the basis is in dB (FR tab), '%' when the
+                   basis is a distortion percentage (THD/HOHD tabs)
+
+    For dB-domain data both offset types translate to a dB add: a '%'
+    offset is a relative amplitude change (+10% -> +0.83 dB).
+
+    For %-domain data the offsets are multiplicative, since distortion %
+    is an amplitude ratio: a 'dB' offset scales by 10^(x/20) (+6 dB
+    doubles the allowed distortion) and a '%' offset scales relative
+    to the basis (+50% on a 1.0% THD basis -> 1.5%). Before v1.1.1 the
+    %-domain path incorrectly ADDED dB-converted numbers to % values.
 
     Returns:
         (basis, upper, lower)
     """
     if basis is None:
         return None, None, None
+
+    if data_unit == '%':
+        # Distortion tabs: multiplicative offsets on the % curve
+        if offset_type == 'dB':
+            up_factor = 10.0 ** (offset_up / 20.0)
+            down_factor = 10.0 ** (-offset_down / 20.0)
+        else:
+            up_factor = 1.0 + offset_up / 100.0
+            down_factor = max(0.0, 1.0 - offset_down / 100.0)
+        upper = basis * up_factor if shape in ('both', 'upper') else None
+        lower = basis * down_factor if shape in ('both', 'lower') else None
+        return basis, upper, lower
 
     if offset_type == 'dB':
         up_db = offset_up
@@ -2113,6 +2137,10 @@ class LimitWorkspace(QWidget):
         self.spin_offset_dn.setDecimals(1)
         self.spin_offset_dn.setSuffix(' dB')
         self.spin_offset_dn.valueChanged.connect(self._recompute_limits)
+        # Default offset type is Symmetric, so the lower spinner starts
+        # disabled and mirrors the upper one (see _sync_offset_dn)
+        self.spin_offset_dn.setEnabled(False)
+        self.spin_offset_up.valueChanged.connect(self._sync_offset_dn)
         of_lay.addWidget(self.spin_offset_dn, 2, 1)
 
         self.lbl_col_offset = QLabel("Column:")
@@ -2533,6 +2561,19 @@ class LimitWorkspace(QWidget):
         self.table.setHorizontalHeaderLabels(labels)
         self._recompute_limits()
 
+    def _sync_offset_dn(self, value):
+        """Mirror the upper offset into the lower one in Symmetric mode.
+
+        Connected once at construction. The symmetry check lives here
+        instead of connecting/disconnecting on mode change — the old
+        approach connected a fresh copy every time Symmetric was selected
+        and never disconnected, so after one visit to Symmetric mode the
+        lower spinner followed the upper one forever, making Asymmetric
+        offsets impossible.
+        """
+        if 'Symmetric' in self.combo_offset_type.currentText():
+            self.spin_offset_dn.setValue(value)
+
     def _on_offset_type_changed(self):
         t = self.combo_offset_type.currentText()
         suffix = ' dB' if 'dB' in t else ' %'
@@ -2542,8 +2583,6 @@ class LimitWorkspace(QWidget):
         self.spin_offset_dn.setEnabled(not is_sym)
         if is_sym:
             self.spin_offset_dn.setValue(self.spin_offset_up.value())
-            self.spin_offset_up.valueChanged.connect(
-                self.spin_offset_dn.setValue)
         self._recompute_limits()
 
     def _on_range_changed(self):
@@ -2686,7 +2725,8 @@ class LimitWorkspace(QWidget):
             basis, otype,
             self.spin_offset_up.value(),
             self.spin_offset_dn.value(),
-            self._current_shape)
+            self._current_shape,
+            data_unit=self.kind_config['unit_short'])
         self.plot.set_limit_curves(ref_freqs, upper, lower, basis)
         basis_label = self._basis_label()
         self._log("Offset: +{}/-{} {} around {}, shape={}".format(

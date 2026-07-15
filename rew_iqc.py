@@ -37,7 +37,7 @@ Architecture:
     REW API spec: http://localhost:4735/doc.json
 """
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 import argparse
 import base64
@@ -162,6 +162,14 @@ class LimitMask:
         default_factory=lambda: ["H10", "H11", "H12", "H13", "H14", "H15"]
     )
     metadata: Dict = field(default_factory=dict)
+    # FR normalization mode, from the limit-tool GUI's metadata.fr block:
+    #   "absolute"  - compare measured dB SPL directly (default)
+    #   "floating"  - best-fit shift the measurement to the envelope midline
+    #                 before evaluation (sensitivity-tolerant limits)
+    #   "normalize" - shift the measurement so it reads 0 dB at norm_ref_freq
+    #                 (limits were built from curves normalized the same way)
+    normalization: str = "absolute"
+    norm_ref_freq: Optional[float] = None
 
     @property
     def has_thd_limits(self) -> bool:
@@ -344,6 +352,7 @@ class IQCResult:
     plot_path: Optional[str] = None
     raw_fr_path: Optional[str] = None
     raw_thd_path: Optional[str] = None
+    mag_shift_db: float = 0.0  # floating/normalize shift applied before eval
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +391,11 @@ class REWClient:
           so we poll for completion by watching the measurement count
     """
 
-    def __init__(self, base_url: str = REW_BASE, timeout: float = 10.0):
-        self.base = base_url.rstrip("/")
+    def __init__(self, base_url: Optional[str] = None, timeout: float = 10.0):
+        # Resolve REW_BASE at call time, not definition time — main() updates
+        # the global from --host/--port, and a definition-time default would
+        # silently ignore those flags (as it did before v1.4.1).
+        self.base = (base_url or REW_BASE).rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
 
@@ -699,6 +711,50 @@ def aggregate_harmonics_pct(
     return aggregate, found, missing
 
 
+def compute_mag_shift(freq_hz: np.ndarray, mag_db: np.ndarray, mask: LimitMask) -> float:
+    """Compute the dB shift to apply to a measurement before evaluation.
+
+    Mirrors the limit-tool GUI's Run Test behavior so masks pass/fail the
+    same way in production as they did when validated in the GUI:
+
+    - "floating": best-fit shift the measurement onto the envelope midline
+      within the mask's evaluation range (mean of midline - measurement,
+      which minimizes squared error). One-sided masks use the defined
+      bound as the midline.
+    - "normalize": shift so the measurement reads 0 dB at norm_ref_freq.
+    - "absolute" (or anything else): no shift.
+    """
+    if mask.normalization == "normalize" and mask.norm_ref_freq:
+        idx = int(np.argmin(np.abs(freq_hz - mask.norm_ref_freq)))
+        return -float(mag_db[idx])
+
+    if mask.normalization != "floating":
+        return 0.0
+
+    f_lo, f_hi = mask.freq_range
+    in_range = (freq_hz >= f_lo) & (freq_hz <= f_hi)
+    if not np.any(in_range):
+        return 0.0
+    f = freq_hz[in_range]
+    m = mag_db[in_range]
+
+    upper = np.interp(f, mask.freq_hz, mask.upper_db)
+    lower = np.interp(f, mask.freq_hz, mask.lower_db)
+    fin_u = np.isfinite(upper)
+    fin_l = np.isfinite(lower)
+
+    mid = np.full(len(f), np.nan)
+    both = fin_u & fin_l
+    mid[both] = (upper[both] + lower[both]) / 2.0
+    mid[fin_u & ~fin_l] = upper[fin_u & ~fin_l]
+    mid[fin_l & ~fin_u] = lower[fin_l & ~fin_u]
+
+    valid = np.isfinite(mid) & np.isfinite(m)
+    if not np.any(valid):
+        return 0.0
+    return float(np.mean(mid[valid] - m[valid]))
+
+
 # ---------------------------------------------------------------------------
 # Limit mask I/O
 # ---------------------------------------------------------------------------
@@ -762,6 +818,15 @@ def load_limit_mask(path: Union[str, Path]) -> LimitMask:
         hohd_ppo = hohd_section.get("ppo", 12)
         hohd_harmonics = hohd_section.get("harmonics", hohd_harmonics)
 
+    # FR normalization mode recorded by the limit-tool GUI. Masks built with
+    # "floating" or "normalize" normalization are meant to be evaluated after
+    # shifting the measurement (see IQCEngine.check_measurement); treating
+    # them as absolute would fail good units on sensitivity spread alone.
+    metadata = d.get("metadata", {})
+    fr_meta = metadata.get("fr", {}) if isinstance(metadata, dict) else {}
+    normalization = str(fr_meta.get("normalization") or "absolute")
+    norm_ref_freq = fr_meta.get("norm_ref_freq")
+
     return LimitMask(
         name=d.get("name", p.stem),
         version=d.get("version", "0"),
@@ -781,7 +846,9 @@ def load_limit_mask(path: Union[str, Path]) -> LimitMask:
         hohd_freq_range=hohd_range,
         hohd_ppo=hohd_ppo,
         hohd_harmonics=hohd_harmonics,
-        metadata=d.get("metadata", {}),
+        metadata=metadata if isinstance(metadata, dict) else {},
+        normalization=normalization,
+        norm_ref_freq=norm_ref_freq,
     )
 
 
@@ -944,8 +1011,11 @@ def plot_result(
 
     # Measurement trace (green = pass, red = fail for overall result)
     trace_color = "#4CAF50" if result.passed else "#F44336"
+    trace_label = result.measurement_name
+    if result.mag_shift_db:
+        trace_label += " (shifted {:+.1f} dB)".format(result.mag_shift_db)
     ax_mag.semilogx(result.freq_hz, result.mag_db, color=trace_color,
-                     linewidth=2, label=result.measurement_name)
+                     linewidth=2, label=trace_label)
 
     # Magnitude violation markers
     if not result.mag_passed:
@@ -1180,10 +1250,18 @@ def plot_result(
 
 
 def open_plot(plot_path: str):
-    """Open a plot image in the default viewer (Preview on macOS)."""
+    """Open a plot image in the platform's default viewer."""
     full_path = os.path.abspath(plot_path)
     log.info("Opening plot: {}".format(full_path))
-    os.system('/usr/bin/open "{}"'.format(full_path))
+    try:
+        if sys.platform == "win32":
+            os.startfile(full_path)
+        elif sys.platform == "darwin":
+            os.system('/usr/bin/open "{}"'.format(full_path))
+        else:
+            os.system('xdg-open "{}"'.format(full_path))
+    except Exception as e:
+        log.warning("Could not open plot viewer: {}".format(e))
 
 
 # ---------------------------------------------------------------------------
@@ -1352,8 +1430,17 @@ class IQCEngine:
             ppo=self.mask.ppo,
         )
 
+        # --- Apply floating/normalize shift if the mask calls for it ---
+        # The shifted trace is what gets evaluated and plotted; the raw CSV
+        # export below always uses the unshifted data as pulled from REW.
+        mag_shift = compute_mag_shift(freq, mag, self.mask)
+        if mag_shift != 0.0:
+            log.info("  {} mask: measurement shifted {:+.2f} dB before evaluation".format(
+                self.mask.normalization, mag_shift))
+        mag_eval = mag + mag_shift
+
         # --- Evaluate magnitude ---
-        mag_passed, mag_details = self.mask.check_magnitude(freq, mag)
+        mag_passed, mag_details = self.mask.check_magnitude(freq, mag_eval)
 
         # --- Fetch distortion data once if any distortion check is needed ---
         thd_freq = np.array([])
@@ -1471,7 +1558,8 @@ class IQCEngine:
             mag_details=mag_details,
             thd_details=thd_details,
             freq_hz=freq,
-            mag_db=mag,
+            mag_db=mag_eval,
+            mag_shift_db=mag_shift,
             thd_freq_hz=thd_freq,
             thd_pct=thd_pct,
             hohd_passed=hohd_passed,

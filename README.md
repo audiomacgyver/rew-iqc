@@ -1,6 +1,6 @@
 # REW IQC Pass/Fail Tool
 
-**v1.4.0** — Speaker incoming quality control via the REW 5.40+ REST API.
+**v1.4.1** — Speaker incoming quality control via the REW 5.40+ REST API.
 
 Automated pass/fail evaluation of loudspeaker frequency response, THD, and HOHD against configurable limit masks. Designed for factory floor IQC where an operator needs a fast, unambiguous PASS/FAIL with full traceability.
 
@@ -217,6 +217,8 @@ Limit masks are JSON files with magnitude limits (always required), plus optiona
 
 `upper_db` and `lower_db` are individually optional. A point with only `upper_db` means no lower bound is enforced at that frequency; a point with only `lower_db` means no upper bound is enforced. This matches what the limit-tool GUI emits when a sigma-computed envelope's upper or lower curve doesn't extend across the entire frequency range.
 
+**Normalization** (v1.4.1+): if the mask's `metadata.fr.normalization` is `"floating"`, the measurement is best-fit shifted onto the envelope midline (within `freq_range_hz`) before evaluation — this makes the mask tolerant of unit-to-unit sensitivity variation. If it's `"normalize"`, the measurement is shifted to read 0 dB at `metadata.fr.norm_ref_freq`. The limit-tool GUI writes these fields automatically based on its Normalization setting; the applied shift is logged and shown in the plot legend. Absent or `"absolute"` means direct dB SPL comparison.
+
 ### THD fields (optional)
 
 If `thd_limits` is omitted, THD is not checked.
@@ -361,7 +363,7 @@ Implementation details discovered during development:
 | `inhomogeneous shape` error on distortion | Fixed in v1.1.0. The parser handles ragged rows where harmonics are missing. |
 | `KeyError: 'upper_db'` on mask load | Fixed in v1.3.1. Update `rew_iqc.py` — the loader now treats individual `upper_db` / `lower_db` as optional. |
 | `HOHD: H10, H11... not present in REW data` | REW isn't reporting that harmonic. Either configure REW to report higher harmonics in Distortion settings, or change the mask's `hohd_limits.harmonics` list to include only what REW returns. |
-| Plot doesn't open in Preview | Test: `open ~/iqc_tool/iqc_plots/somefile.png`. Check log for "Opening plot:" line. |
+| Plot doesn't open in the image viewer | Check log for "Opening plot:" line. Uses Preview on macOS, the default viewer on Windows, `xdg-open` on Linux. |
 | `SyntaxError: from __future__` | Must be the very first line in the file. Re-copy the script from the repo. |
 | urllib3 OpenSSL warning | Cosmetic. macOS system Python 3.9 uses LibreSSL. Install Python 3.10+ via Homebrew to resolve. |
 | `TimeoutError: Measurement did not complete` | Default is 60s. Adjust in `measure_spl()` if your sweep is longer. |
@@ -370,7 +372,7 @@ Implementation details discovered during development:
 
 ```
 rew-iqc/
-  rew_iqc.py                              # Main script (v1.4.0)
+  rew_iqc.py                              # Main script (v1.4.1)
   README.md                               # This file
   CHANGELOG.md                            # Version history for both tools
   LICENSE                                  # MIT License
