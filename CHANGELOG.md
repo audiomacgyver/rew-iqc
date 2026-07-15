@@ -6,6 +6,18 @@ The two tools are versioned separately because they're typically updated togethe
 
 ---
 
+## rew_iqc.py — v1.4.0 (2026-07-15)
+
+### Added
+- Raw data export: every evaluation now writes the data pulled from REW to CSV files in `iqc_raw/`, alongside the plot and using the same SN-stamped base name. Two files per unit, matching what an operator would export from REW by hand: `<base>_fr.csv` (`freq_hz, spl_db[, phase_deg]`) and `<base>_thd.csv` (`freq_hz, thd_pct`). This replaces the manual "export measurement as text from REW" step.
+- `--no-raw` CLI flag to disable the raw export.
+- Distortion data is now fetched even for magnitude-only masks when raw export is enabled, so the raw THD CSV is written regardless of which checks the mask configures.
+- `IQCResult` carries new `raw_fr_path` and `raw_thd_path` fields.
+
+### Fixed
+- Duplicate rows in the daily CSV report: `IQCEngine.save_report()` used to append the engine's *entire* accumulated results list on every call, and operator mode calls it after each unit — so a session of N units wrote N·(N+1)/2 rows (unit 1 appeared N times). `save_report()` now tracks what has already been flushed and appends only new results. Existing reports written by earlier versions may contain duplicates; dedup them on `timestamp + serial_number` if you need clean historical yield numbers.
+- Result plots now render on matplotlib older than 3.6: panel height ratios are passed via `gridspec_kw` instead of the `height_ratios` kwarg to `plt.subplots()`, which was only added in matplotlib 3.6 and crashed with `AttributeError: 'Figure' object has no property 'height_ratios'` on older installs (e.g. the Python 3.7 that ships with Qualcomm's ADK Toolkit).
+
 ## rew_iqc.py — v1.3.1 (2026-04-29)
 
 ### Fixed

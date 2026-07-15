@@ -1,6 +1,6 @@
 # REW IQC Pass/Fail Tool
 
-**v1.3.1** — Speaker incoming quality control via the REW 5.40+ REST API.
+**v1.4.0** — Speaker incoming quality control via the REW 5.40+ REST API.
 
 Automated pass/fail evaluation of loudspeaker frequency response, THD, and HOHD against configurable limit masks. Designed for factory floor IQC where an operator needs a fast, unambiguous PASS/FAIL with full traceability.
 
@@ -18,6 +18,7 @@ Automated pass/fail evaluation of loudspeaker frequency response, THD, and HOHD 
 6. Evaluates HOHD (Higher-Order Harmonic Distortion) against a separate ceiling using a user-selected band of harmonics aggregated by sqrt-sum-of-squares (optional)
 7. Displays a large, color-coded PASS/FAIL result (console + plot image)
 8. Logs every result with serial number to a daily CSV report for traceability
+9. Exports the raw data pulled from REW (FR + THD) to CSV files per unit — no manual REW export needed
 
 A DUT must pass **all configured checks** (magnitude AND THD AND HOHD where defined) to receive an overall PASS.
 
@@ -37,6 +38,7 @@ The Python script is a thin REST client. All audio I/O, sweep generation, signal
        v
    iqc_plots/*.png
    iqc_reports/*.csv
+   iqc_raw/*.csv
 ```
 
 The companion **limit_tool/** GUI builds the limit-mask JSON from a batch of golden-sample measurements. See [limit_tool/README.md](limit_tool/README.md).
@@ -281,6 +283,22 @@ Saved to `iqc_plots/`. The plot adapts to which limit sections the mask defines:
 
 Each panel has its own pass/fail badge. The HOHD panel includes the harmonic list in its legend so it's clear what's being aggregated.
 
+### Raw data CSVs
+
+Saved to `iqc_raw/`, two files per evaluation (FR and distortion come back from REW on different frequency axes, so they get separate files). Same SN-stamped base name as the plot:
+
+```
+iqc_raw/
+  SN-00142_Unit A_2026-03-25_143000_fr.csv
+  SN-00142_Unit A_2026-03-25_143000_thd.csv
+```
+
+**`*_fr.csv`** — `freq_hz, spl_db` (plus `phase_deg` when REW provides phase), at the smoothing/ppo the mask requested.
+
+**`*_thd.csv`** — `freq_hz, thd_pct` (REW's aggregated THD column, in percent). Frequencies where REW reported no THD value are omitted.
+
+Raw export is on by default (including for magnitude-only masks — THD is still fetched and saved if REW has it). Disable with `--no-raw`.
+
 ### CSV reports
 
 Appended to `iqc_reports/iqc_report_YYYYMMDD.csv` with columns:
@@ -313,6 +331,7 @@ Options:
   -r, --report                Write CSV report (automatic in operator mode)
   -a, --auto                  Auto-trigger sweeps (requires REW Pro)
   --show-plots                Display plots interactively
+  --no-raw                    Skip writing raw FR/distortion CSVs to iqc_raw/
   --create-example-mask PATH  Generate example limit mask and exit
   --host HOST                 REW API host (default: http://127.0.0.1)
   --port PORT                 REW API port (default: 4735)
@@ -351,7 +370,7 @@ Implementation details discovered during development:
 
 ```
 rew-iqc/
-  rew_iqc.py                              # Main script (v1.3.1)
+  rew_iqc.py                              # Main script (v1.4.0)
   README.md                               # This file
   CHANGELOG.md                            # Version history for both tools
   LICENSE                                  # MIT License
@@ -366,6 +385,9 @@ rew-iqc/
     SN-00142_L_R Unit A_2026-03-25.png    # One plot per evaluation
   iqc_reports/                             # (gitignored — output)
     iqc_report_20260325.csv                # Daily CSV report
+  iqc_raw/                                 # (gitignored — output)
+    SN-00142_..._fr.csv                    # Raw FR data per evaluation
+    SN-00142_..._thd.csv                   # Raw THD data per evaluation
 ```
 
 ## License
