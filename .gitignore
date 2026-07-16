@@ -39,3 +39,6 @@ limit_tool/LimitV3.json
 limit_tool/new-limits.json
 limit_tool/test*.json
 limit_tool/V2*Limits*.txt
+
+# Offline-install wheel cache (transferred by USB to air-gapped stations)
+wheels/
