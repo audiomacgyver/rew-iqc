@@ -6,6 +6,25 @@ The two tools are versioned separately because they're typically updated togethe
 
 ---
 
+## rew_iqc.py — v1.4.1 (2026-07-15)
+
+### Fixed
+- `--host` / `--port` were silently ignored in operator mode (the default mode): `REWClient`'s default base URL was bound at class-definition time, so `main()` updating the global had no effect on the no-arg `REWClient()` constructed by `operator_loop`. The default is now resolved at call time. Batch and single-measurement modes were unaffected (they passed the base explicitly).
+- Masks exported from the limit-tool GUI with **floating** or **normalize-to-frequency** normalization are now evaluated the way the GUI documents (and the way its own Run Test button behaves): floating masks best-fit shift the measurement to the envelope midline within the evaluation range before comparison; normalize masks shift the measurement to read 0 dB at `metadata.fr.norm_ref_freq`. Previously the normalization metadata was ignored and such masks were compared as absolute dB SPL, so normal unit-to-unit sensitivity spread produced false failures. Absolute masks (the default) are unaffected. The applied shift is logged, stored on `IQCResult.mag_shift_db`, and shown in the plot legend; the raw FR CSV always keeps the unshifted data as pulled from REW.
+- `open_plot` was macOS-only (`/usr/bin/open`); it now uses `os.startfile` on Windows and `xdg-open` on Linux.
+
+## rew_iqc.py — v1.4.0 (2026-07-15)
+
+### Added
+- Raw data export: every evaluation now writes the data pulled from REW to CSV files in `iqc_raw/`, alongside the plot and using the same SN-stamped base name. Two files per unit, matching what an operator would export from REW by hand: `<base>_fr.csv` (`freq_hz, spl_db[, phase_deg]`) and `<base>_thd.csv` (`freq_hz, thd_pct`). This replaces the manual "export measurement as text from REW" step.
+- `--no-raw` CLI flag to disable the raw export.
+- Distortion data is now fetched even for magnitude-only masks when raw export is enabled, so the raw THD CSV is written regardless of which checks the mask configures.
+- `IQCResult` carries new `raw_fr_path` and `raw_thd_path` fields.
+
+### Fixed
+- Duplicate rows in the daily CSV report: `IQCEngine.save_report()` used to append the engine's *entire* accumulated results list on every call, and operator mode calls it after each unit — so a session of N units wrote N·(N+1)/2 rows (unit 1 appeared N times). `save_report()` now tracks what has already been flushed and appends only new results. Existing reports written by earlier versions may contain duplicates; dedup them on `timestamp + serial_number` if you need clean historical yield numbers.
+- Result plots now render on matplotlib older than 3.6: panel height ratios are passed via `gridspec_kw` instead of the `height_ratios` kwarg to `plt.subplots()`, which was only added in matplotlib 3.6 and crashed with `AttributeError: 'Figure' object has no property 'height_ratios'` on older installs (e.g. the Python 3.7 that ships with Qualcomm's ADK Toolkit).
+
 ## rew_iqc.py — v1.3.1 (2026-04-29)
 
 ### Fixed
@@ -35,6 +54,12 @@ The two tools are versioned separately because they're typically updated togethe
 - The CSV report adds the new `hohd_result` column at position 9, before `violations_summary` and `plot_file`. Downstream parsers that read by column name are unaffected; parsers that read by index need updating.
 
 ---
+
+## limit_tool (rew_limits_gui.py) — v1.1.1 (2026-07-15)
+
+### Fixed
+- Asymmetric offsets were impossible after ever selecting a Symmetric offset type: switching to Symmetric connected a fresh `valueChanged` handler that mirrored the upper spinner into the lower one and never disconnected it, so the lower spinner kept following the upper one in Asymmetric mode (and duplicate connections accumulated on every toggle). The mirror is now a single permanent connection that checks the current mode. The lower spinner also starts disabled, matching the default Symmetric selection.
+- Offset limits on the THD and HOHD tabs used dB-domain math on %-domain data: a "%" offset was converted to dB via `20·log10(1 + x/100)` and *added* to the percent basis (so +50% on a 1.0% THD basis produced 4.5% instead of 1.5%), and a "dB" offset added its raw value as percentage points. Offsets on %-domain tabs are now multiplicative, treating distortion % as the amplitude ratio it is: a dB offset scales by `10^(x/20)` (+6 dB doubles the allowed distortion) and a % offset scales relative to the basis (+50% → 1.5×). The FR tab's dB-domain behavior is unchanged. Re-check any THD/HOHD masks built with the offset method in earlier versions.
 
 ## limit_tool (rew_limits_gui.py) — v1.1.0 (2026-04-29)
 

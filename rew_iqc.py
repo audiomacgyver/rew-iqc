@@ -37,7 +37,7 @@ Architecture:
     REW API spec: http://localhost:4735/doc.json
 """
 
-__version__ = "1.3.1"
+__version__ = "1.4.1"
 
 import argparse
 import base64
@@ -79,6 +79,7 @@ REW_BASE = "{}:{}".format(REW_HOST, REW_PORT)
 # Output directories (created automatically)
 PLOT_DIR = Path("iqc_plots")
 REPORT_DIR = Path("iqc_reports")
+RAW_DIR = Path("iqc_raw")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -161,6 +162,14 @@ class LimitMask:
         default_factory=lambda: ["H10", "H11", "H12", "H13", "H14", "H15"]
     )
     metadata: Dict = field(default_factory=dict)
+    # FR normalization mode, from the limit-tool GUI's metadata.fr block:
+    #   "absolute"  - compare measured dB SPL directly (default)
+    #   "floating"  - best-fit shift the measurement to the envelope midline
+    #                 before evaluation (sensitivity-tolerant limits)
+    #   "normalize" - shift the measurement so it reads 0 dB at norm_ref_freq
+    #                 (limits were built from curves normalized the same way)
+    normalization: str = "absolute"
+    norm_ref_freq: Optional[float] = None
 
     @property
     def has_thd_limits(self) -> bool:
@@ -341,11 +350,25 @@ class IQCResult:
     hohd_freq_hz: np.ndarray = field(default_factory=lambda: np.array([]))
     hohd_pct: np.ndarray = field(default_factory=lambda: np.array([]))
     plot_path: Optional[str] = None
+    raw_fr_path: Optional[str] = None
+    raw_thd_path: Optional[str] = None
+    mag_shift_db: float = 0.0  # floating/normalize shift applied before eval
 
 
 # ---------------------------------------------------------------------------
 # REW API Client
 # ---------------------------------------------------------------------------
+
+def short_column_key(header: str) -> str:
+    """Map a REW distortion column header to a short key.
+
+    E.g. "H2 (dBr)" -> "H2", "THD (%)" -> "THD",
+    "Fundamental (dB)" -> "Fundamental".
+    """
+    if "(" in header:
+        return header.split("(")[0].strip()
+    return header.strip()
+
 
 class REWClient:
     """Thin wrapper around the REW V5.40+ REST API.
@@ -368,8 +391,11 @@ class REWClient:
           so we poll for completion by watching the measurement count
     """
 
-    def __init__(self, base_url: str = REW_BASE, timeout: float = 10.0):
-        self.base = base_url.rstrip("/")
+    def __init__(self, base_url: Optional[str] = None, timeout: float = 10.0):
+        # Resolve REW_BASE at call time, not definition time — main() updates
+        # the global from --host/--port, and a definition-time default would
+        # silently ignore those flags (as it did before v1.4.1).
+        self.base = (base_url or REW_BASE).rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
 
@@ -535,14 +561,7 @@ class REWClient:
 
         # Map full header strings to short keys (e.g. "H2 (dBr)" -> "H2",
         # "THD (%)" -> "THD", "Fundamental (dB)" -> "Fundamental")
-        short_keys = []
-        for h in headers:
-            # Take the part before any space-paren (units block)
-            if "(" in h:
-                key = h.split("(")[0].strip()
-            else:
-                key = h.strip()
-            short_keys.append(key)
+        short_keys = [short_column_key(h) for h in headers]
 
         # Allocate freq + per-column buffers
         freq_list = []
@@ -692,6 +711,50 @@ def aggregate_harmonics_pct(
     return aggregate, found, missing
 
 
+def compute_mag_shift(freq_hz: np.ndarray, mag_db: np.ndarray, mask: LimitMask) -> float:
+    """Compute the dB shift to apply to a measurement before evaluation.
+
+    Mirrors the limit-tool GUI's Run Test behavior so masks pass/fail the
+    same way in production as they did when validated in the GUI:
+
+    - "floating": best-fit shift the measurement onto the envelope midline
+      within the mask's evaluation range (mean of midline - measurement,
+      which minimizes squared error). One-sided masks use the defined
+      bound as the midline.
+    - "normalize": shift so the measurement reads 0 dB at norm_ref_freq.
+    - "absolute" (or anything else): no shift.
+    """
+    if mask.normalization == "normalize" and mask.norm_ref_freq:
+        idx = int(np.argmin(np.abs(freq_hz - mask.norm_ref_freq)))
+        return -float(mag_db[idx])
+
+    if mask.normalization != "floating":
+        return 0.0
+
+    f_lo, f_hi = mask.freq_range
+    in_range = (freq_hz >= f_lo) & (freq_hz <= f_hi)
+    if not np.any(in_range):
+        return 0.0
+    f = freq_hz[in_range]
+    m = mag_db[in_range]
+
+    upper = np.interp(f, mask.freq_hz, mask.upper_db)
+    lower = np.interp(f, mask.freq_hz, mask.lower_db)
+    fin_u = np.isfinite(upper)
+    fin_l = np.isfinite(lower)
+
+    mid = np.full(len(f), np.nan)
+    both = fin_u & fin_l
+    mid[both] = (upper[both] + lower[both]) / 2.0
+    mid[fin_u & ~fin_l] = upper[fin_u & ~fin_l]
+    mid[fin_l & ~fin_u] = lower[fin_l & ~fin_u]
+
+    valid = np.isfinite(mid) & np.isfinite(m)
+    if not np.any(valid):
+        return 0.0
+    return float(np.mean(mid[valid] - m[valid]))
+
+
 # ---------------------------------------------------------------------------
 # Limit mask I/O
 # ---------------------------------------------------------------------------
@@ -755,6 +818,15 @@ def load_limit_mask(path: Union[str, Path]) -> LimitMask:
         hohd_ppo = hohd_section.get("ppo", 12)
         hohd_harmonics = hohd_section.get("harmonics", hohd_harmonics)
 
+    # FR normalization mode recorded by the limit-tool GUI. Masks built with
+    # "floating" or "normalize" normalization are meant to be evaluated after
+    # shifting the measurement (see IQCEngine.check_measurement); treating
+    # them as absolute would fail good units on sensitivity spread alone.
+    metadata = d.get("metadata", {})
+    fr_meta = metadata.get("fr", {}) if isinstance(metadata, dict) else {}
+    normalization = str(fr_meta.get("normalization") or "absolute")
+    norm_ref_freq = fr_meta.get("norm_ref_freq")
+
     return LimitMask(
         name=d.get("name", p.stem),
         version=d.get("version", "0"),
@@ -774,7 +846,9 @@ def load_limit_mask(path: Union[str, Path]) -> LimitMask:
         hohd_freq_range=hohd_range,
         hohd_ppo=hohd_ppo,
         hohd_harmonics=hohd_harmonics,
-        metadata=d.get("metadata", {}),
+        metadata=metadata if isinstance(metadata, dict) else {},
+        normalization=normalization,
+        norm_ref_freq=norm_ref_freq,
     )
 
 
@@ -875,19 +949,24 @@ def plot_result(
 
     n_panels = 1 + (1 if has_thd else 0) + (1 if has_hohd else 0)
 
+    # Note: height_ratios goes via gridspec_kw for compatibility with
+    # matplotlib < 3.6 (the direct kwarg was only added in 3.6).
     if n_panels == 3:
         fig, (ax_mag, ax_thd, ax_hohd) = plt.subplots(
-            3, 1, figsize=(14, 11), height_ratios=[3, 2, 2], sharex=True,
+            3, 1, figsize=(14, 11), sharex=True,
+            gridspec_kw={"height_ratios": [3, 2, 2]},
         )
     elif n_panels == 2 and has_thd:
         fig, (ax_mag, ax_thd) = plt.subplots(
-            2, 1, figsize=(14, 9), height_ratios=[3, 2], sharex=True,
+            2, 1, figsize=(14, 9), sharex=True,
+            gridspec_kw={"height_ratios": [3, 2]},
         )
         ax_hohd = None
     elif n_panels == 2 and has_hohd:
         # HOHD-only second panel (rare, but possible)
         fig, (ax_mag, ax_hohd) = plt.subplots(
-            2, 1, figsize=(14, 9), height_ratios=[3, 2], sharex=True,
+            2, 1, figsize=(14, 9), sharex=True,
+            gridspec_kw={"height_ratios": [3, 2]},
         )
         ax_thd = None
     else:
@@ -932,8 +1011,11 @@ def plot_result(
 
     # Measurement trace (green = pass, red = fail for overall result)
     trace_color = "#4CAF50" if result.passed else "#F44336"
+    trace_label = result.measurement_name
+    if result.mag_shift_db:
+        trace_label += " (shifted {:+.1f} dB)".format(result.mag_shift_db)
     ax_mag.semilogx(result.freq_hz, result.mag_db, color=trace_color,
-                     linewidth=2, label=result.measurement_name)
+                     linewidth=2, label=trace_label)
 
     # Magnitude violation markers
     if not result.mag_passed:
@@ -1168,10 +1250,82 @@ def plot_result(
 
 
 def open_plot(plot_path: str):
-    """Open a plot image in the default viewer (Preview on macOS)."""
+    """Open a plot image in the platform's default viewer."""
     full_path = os.path.abspath(plot_path)
     log.info("Opening plot: {}".format(full_path))
-    os.system('/usr/bin/open "{}"'.format(full_path))
+    try:
+        if sys.platform == "win32":
+            os.startfile(full_path)
+        elif sys.platform == "darwin":
+            os.system('/usr/bin/open "{}"'.format(full_path))
+        else:
+            os.system('xdg-open "{}"'.format(full_path))
+    except Exception as e:
+        log.warning("Could not open plot viewer: {}".format(e))
+
+
+# ---------------------------------------------------------------------------
+# Raw data export
+# ---------------------------------------------------------------------------
+
+def write_raw_data_csvs(
+    base_name: str,
+    freq_hz: np.ndarray,
+    mag_db: np.ndarray,
+    phase_deg: np.ndarray,
+    thd_freq_hz: np.ndarray,
+    thd_pct: np.ndarray,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Write the raw measurement data pulled from REW to CSV files.
+
+    Mirrors what an operator would export from REW by hand: the
+    frequency response and the THD trace. FR and distortion live on
+    different frequency axes, so they get separate files in RAW_DIR:
+
+        <base_name>_fr.csv    freq_hz, spl_db[, phase_deg]
+        <base_name>_thd.csv   freq_hz, thd_pct
+
+    Returns:
+        (fr_path, thd_path) as strings; either may be None if that
+        data wasn't available.
+    """
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    fr_path = None
+    thd_path = None
+
+    # --- Frequency response ---
+    if len(freq_hz) > 0 and len(mag_db) == len(freq_hz):
+        has_phase = phase_deg is not None and len(phase_deg) == len(freq_hz)
+        p = RAW_DIR / "{}_fr.csv".format(base_name)
+        with open(p, "w", newline="") as f:
+            writer = csv.writer(f)
+            header = ["freq_hz", "spl_db"]
+            if has_phase:
+                header.append("phase_deg")
+            writer.writerow(header)
+            for i in range(len(freq_hz)):
+                row = ["{:.6g}".format(freq_hz[i]), "{:.4f}".format(mag_db[i])]
+                if has_phase:
+                    row.append("{:.4f}".format(phase_deg[i]))
+                writer.writerow(row)
+        fr_path = str(p)
+        log.info("Raw FR data saved: {}".format(p))
+
+    # --- THD ---
+    if len(thd_freq_hz) > 0 and len(thd_pct) == len(thd_freq_hz):
+        p = RAW_DIR / "{}_thd.csv".format(base_name)
+        with open(p, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["freq_hz", "thd_pct"])
+            for i in range(len(thd_freq_hz)):
+                writer.writerow([
+                    "{:.6g}".format(thd_freq_hz[i]),
+                    "{:.6g}".format(thd_pct[i]),
+                ])
+        thd_path = str(p)
+        log.info("Raw THD data saved: {}".format(p))
+
+    return fr_path, thd_path
 
 
 # ---------------------------------------------------------------------------
@@ -1247,10 +1401,12 @@ def write_csv_report(results: List[IQCResult], path: Union[str, Path]):
 class IQCEngine:
     """Orchestrates the evaluation pipeline: fetch -> compare -> report."""
 
-    def __init__(self, rew: REWClient, mask: LimitMask):
+    def __init__(self, rew: REWClient, mask: LimitMask, save_raw: bool = True):
         self.rew = rew
         self.mask = mask
+        self.save_raw = save_raw
         self.results = []  # type: List[IQCResult]
+        self._reported_count = 0  # results already flushed to the CSV report
 
     def check_measurement(
         self,
@@ -1268,14 +1424,23 @@ class IQCEngine:
         log.info("Checking: {} (UUID: {})".format(label, uuid))
 
         # --- Fetch magnitude data ---
-        freq, mag, _phase = self.rew.get_frequency_response(
+        freq, mag, phase = self.rew.get_frequency_response(
             id_or_uuid,
             smoothing=self.mask.smoothing,
             ppo=self.mask.ppo,
         )
 
+        # --- Apply floating/normalize shift if the mask calls for it ---
+        # The shifted trace is what gets evaluated and plotted; the raw CSV
+        # export below always uses the unshifted data as pulled from REW.
+        mag_shift = compute_mag_shift(freq, mag, self.mask)
+        if mag_shift != 0.0:
+            log.info("  {} mask: measurement shifted {:+.2f} dB before evaluation".format(
+                self.mask.normalization, mag_shift))
+        mag_eval = mag + mag_shift
+
         # --- Evaluate magnitude ---
-        mag_passed, mag_details = self.mask.check_magnitude(freq, mag)
+        mag_passed, mag_details = self.mask.check_magnitude(freq, mag_eval)
 
         # --- Fetch distortion data once if any distortion check is needed ---
         thd_freq = np.array([])
@@ -1288,7 +1453,16 @@ class IQCEngine:
         hohd_passed = True
         hohd_details = {"passed": True, "violations": [], "points_evaluated": 0}
 
-        need_distortion = self.mask.has_thd_limits or self.mask.has_hohd_limits
+        # Kept for the raw data export
+        dist_freq = np.array([])
+        dist_harmonics = {}  # type: Dict[str, np.ndarray]
+
+        # Fetch distortion when any distortion check is configured, and also
+        # when exporting raw data (so the raw THD CSV is written even for
+        # magnitude-only masks).
+        need_distortion = (
+            self.mask.has_thd_limits or self.mask.has_hohd_limits or self.save_raw
+        )
         if need_distortion:
             # Use the higher of the two PPO values so a single fetch serves both.
             dist_ppo = max(self.mask.thd_ppo, self.mask.hohd_ppo) if (
@@ -1298,6 +1472,7 @@ class IQCEngine:
                 dist_freq, harmonics, _headers = self.rew.get_distortion_full(
                     id_or_uuid, unit="percent", ppo=dist_ppo,
                 )
+                dist_harmonics = harmonics
 
                 # --- Evaluate THD using REW's pre-aggregated THD column ---
                 if self.mask.has_thd_limits:
@@ -1358,6 +1533,19 @@ class IQCEngine:
         passed = mag_passed and thd_passed and hohd_passed
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        # Filesystem-safe base name shared by the plot and raw data files
+        safe_name = "".join(
+            c if c.isalnum() or c in "-_ " else "_" for c in name
+        )
+        ts_file = ts.replace(":", "").replace(" ", "_")
+        if serial_number:
+            safe_sn = "".join(
+                c if c.isalnum() or c in "-_" else "_" for c in serial_number
+            )
+            file_base = "{}_{}_{}".format(safe_sn, safe_name, ts_file)
+        else:
+            file_base = "{}_{}".format(safe_name, ts_file)
+
         result = IQCResult(
             timestamp=ts,
             measurement_name=name,
@@ -1370,7 +1558,8 @@ class IQCEngine:
             mag_details=mag_details,
             thd_details=thd_details,
             freq_hz=freq,
-            mag_db=mag,
+            mag_db=mag_eval,
+            mag_shift_db=mag_shift,
             thd_freq_hz=thd_freq,
             thd_pct=thd_pct,
             hohd_passed=hohd_passed,
@@ -1381,24 +1570,31 @@ class IQCEngine:
 
         # Generate and save the plot
         if save_plot or show_plot:
-            safe_name = "".join(
-                c if c.isalnum() or c in "-_ " else "_" for c in name
-            )
-            if serial_number:
-                safe_sn = "".join(
-                    c if c.isalnum() or c in "-_" else "_" for c in serial_number
-                )
-                plot_name = "{}_{}_{}".format(
-                    safe_sn, safe_name, ts.replace(":", "").replace(" ", "_")
-                )
-            else:
-                plot_name = "{}_{}".format(
-                    safe_name, ts.replace(":", "").replace(" ", "_")
-                )
-            plot_file = PLOT_DIR / "{}.png".format(plot_name)
+            plot_file = PLOT_DIR / "{}.png".format(file_base)
             result.plot_path = plot_result(
                 result, self.mask, plot_file, show=show_plot
             )
+
+        # Export the raw data pulled from REW alongside the plot.
+        # The THD trace is derived from the distortion fetch directly (not
+        # from the evaluation arrays) so it's written even when the mask
+        # doesn't define THD limits.
+        if self.save_raw:
+            try:
+                raw_thd_freq = np.array([])
+                raw_thd_pct = np.array([])
+                thd_col = dist_harmonics.get("THD", np.array([]))
+                if len(dist_freq) > 0 and len(thd_col) > 0:
+                    valid = ~np.isnan(thd_col)
+                    raw_thd_freq = dist_freq[valid]
+                    raw_thd_pct = thd_col[valid]
+                raw_fr, raw_thd = write_raw_data_csvs(
+                    file_base, freq, mag, phase, raw_thd_freq, raw_thd_pct,
+                )
+                result.raw_fr_path = raw_fr
+                result.raw_thd_path = raw_thd
+            except Exception as e:
+                log.warning("  Could not write raw data CSVs: {}".format(e))
 
         self.results.append(result)
 
@@ -1455,21 +1651,30 @@ class IQCEngine:
         return results
 
     def save_report(self, path: Optional[Union[str, Path]] = None):
-        """Write accumulated results to a CSV report."""
-        if not self.results:
-            log.warning("No results to report")
+        """Append results to a CSV report.
+
+        Only results not yet reported are written, so this can be called
+        after every measurement (operator mode) without duplicating rows
+        already in the file. Assumes the same report path across calls
+        within a session.
+        """
+        new_results = self.results[self._reported_count:]
+        if not new_results:
+            log.warning("No new results to report")
             return
         if path is None:
             ts = datetime.now().strftime("%Y%m%d")
             path = REPORT_DIR / "iqc_report_{}.csv".format(ts)
-        write_csv_report(self.results, path)
+        write_csv_report(new_results, path)
+        self._reported_count = len(self.results)
 
 
 # ---------------------------------------------------------------------------
 # Operator workflow (interactive mode)
 # ---------------------------------------------------------------------------
 
-def operator_loop(mask_path: str, show_plots: bool = False, auto_measure: bool = False):
+def operator_loop(mask_path: str, show_plots: bool = False, auto_measure: bool = False,
+                  save_raw: bool = True):
     """Interactive operator loop for factory floor use."""
     rew = REWClient()
     if not rew.ping():
@@ -1504,7 +1709,7 @@ def operator_loop(mask_path: str, show_plots: bool = False, auto_measure: bool =
     else:
         log.info("  HOHD limits: not defined")
 
-    engine = IQCEngine(rew, mask)
+    engine = IQCEngine(rew, mask, save_raw=save_raw)
     ts = datetime.now().strftime("%Y%m%d")
     report_path = REPORT_DIR / "iqc_report_{}.csv".format(ts)
 
@@ -1643,6 +1848,10 @@ def main():
         help="Display plots interactively (default: save only)",
     )
     parser.add_argument(
+        "--no-raw", action="store_true",
+        help="Skip writing raw FR/distortion data CSVs to iqc_raw/",
+    )
+    parser.add_argument(
         "--create-example-mask", type=str, default=None,
         metavar="PATH",
         help="Generate an example limit mask JSON and exit",
@@ -1673,7 +1882,8 @@ def main():
             print("\nThen run:")
             print("  python3 rew_iqc.py --limits limits/speaker.json")
             return
-        operator_loop(args.limits, show_plots=args.show_plots, auto_measure=args.auto)
+        operator_loop(args.limits, show_plots=args.show_plots, auto_measure=args.auto,
+                      save_raw=not args.no_raw)
         return
 
     if args.limits is None:
@@ -1685,7 +1895,7 @@ def main():
         sys.exit(1)
 
     mask = load_limit_mask(args.limits)
-    engine = IQCEngine(rew, mask)
+    engine = IQCEngine(rew, mask, save_raw=not args.no_raw)
 
     if args.batch:
         engine.check_all(save_plots=True)

@@ -1,6 +1,7 @@
 # Output directories (generated per-run, not for version control)
 iqc_plots/
 iqc_reports/
+iqc_raw/
 
 # Python
 __pycache__/
