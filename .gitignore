@@ -30,6 +30,10 @@ Thumbs.db
 # scratchpad created by the limit tool's combined export.
 limits/from_gui.json
 
+# Production limit mask — real spec data, must never land in the public repo.
+# rew_iqc.py uses this file as its default mask when present (see DEFAULT_MASK).
+limits/iqc_spk.json
+
 # Old experimental limit files retained locally only
 limit_tool/LimitV3.json
 limit_tool/new-limits.json

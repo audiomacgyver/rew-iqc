@@ -1,6 +1,6 @@
 # REW IQC Pass/Fail Tool
 
-**v1.4.1** — Speaker incoming quality control via the REW 5.40+ REST API.
+**v1.5.0** — Speaker incoming quality control via the REW 5.40+ REST API.
 
 Automated pass/fail evaluation of loudspeaker frequency response, THD, and HOHD against configurable limit masks. Designed for factory floor IQC where an operator needs a fast, unambiguous PASS/FAIL with full traceability.
 
@@ -327,7 +327,8 @@ A new report file is created each day. Results are appended within the day.
 python3 rew_iqc.py [OPTIONS]
 
 Options:
-  -l, --limits PATH           Limit mask JSON file (required for evaluation)
+  -l, --limits PATH           Limit mask JSON file (default: limits/iqc_spk.json
+                              next to the script, if present)
   -m, --measurement ID        Evaluate specific measurement by index or UUID
   -b, --batch                 Evaluate all loaded measurements
   -r, --report                Write CSV report (automatic in operator mode)
@@ -372,7 +373,9 @@ Implementation details discovered during development:
 
 ```
 rew-iqc/
-  rew_iqc.py                              # Main script (v1.4.1)
+  rew_iqc.py                              # Main script (v1.5.0)
+  limits/iqc_spk.json                      # (gitignored) default production mask,
+                                           #   auto-used when --limits is omitted
   README.md                               # This file
   CHANGELOG.md                            # Version history for both tools
   LICENSE                                  # MIT License

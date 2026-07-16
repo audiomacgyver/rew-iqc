@@ -37,7 +37,7 @@ Architecture:
     REW API spec: http://localhost:4735/doc.json
 """
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 import argparse
 import base64
@@ -80,6 +80,12 @@ REW_BASE = "{}:{}".format(REW_HOST, REW_PORT)
 PLOT_DIR = Path("iqc_plots")
 REPORT_DIR = Path("iqc_reports")
 RAW_DIR = Path("iqc_raw")
+
+# Default limit mask, used when --limits is not given. Resolved relative to
+# this script (not the working directory) so the tool can be launched from
+# anywhere. The file is intentionally NOT tracked in git — production spec
+# limits stay out of the public repo; drop your mask in place locally.
+DEFAULT_MASK = Path(__file__).resolve().parent / "limits" / "iqc_spk.json"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1825,7 +1831,8 @@ def main():
     )
     parser.add_argument(
         "--limits", "-l", type=str, default=None,
-        help="Path to limit mask JSON file",
+        help="Path to limit mask JSON file (default: limits/iqc_spk.json "
+             "next to this script, if present)",
     )
     parser.add_argument(
         "--measurement", "-m", type=str, default=None,
@@ -1874,6 +1881,10 @@ def main():
     if args.create_example_mask:
         create_example_limit_mask(args.create_example_mask)
         return
+
+    if args.limits is None and DEFAULT_MASK.exists():
+        args.limits = str(DEFAULT_MASK)
+        log.info("Using default limit mask: {}".format(args.limits))
 
     if args.measurement is None and not args.batch:
         if args.limits is None:

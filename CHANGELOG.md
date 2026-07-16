@@ -6,6 +6,11 @@ The two tools are versioned separately because they're typically updated togethe
 
 ---
 
+## rew_iqc.py — v1.5.0 (2026-07-16)
+
+### Added
+- Default limit mask: when `--limits` is not given, the tool now looks for `limits/iqc_spk.json` next to the script and uses it if present (logged at startup). This lets an offline production station run `python rew_iqc.py` with no arguments. The file is deliberately gitignored — production spec limits stay out of the public repo; drop your mask in place locally (build it with the limit-tool GUI or convert from a spec sheet).
+
 ## rew_iqc.py — v1.4.1 (2026-07-15)
 
 ### Fixed
